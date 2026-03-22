@@ -1,125 +1,115 @@
 # Architecture
 
-## System Overview
+## 10-Layer Fund Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        VERCEL (CDN)                              │
-│                                                                  │
-│   Next.js 16 Static Site ─── React 19 + TypeScript              │
-│   ┌───────────┐  ┌──────────────┐  ┌──────────────────────┐    │
-│   │  Landing   │  │  Machine Lab │  │   Results Panel       │    │
-│   │  Page (/)  │  │  Page (/lab) │  │  Charts + Metrics     │    │
-│   └───────────┘  └──────┬───────┘  └──────────┬───────────┘    │
-│                          │                      │                │
-│                    Static JSON ──── /public/data/*.json          │
-│                    (8 files, ~200KB total)                        │
-└─────────────────────────┬───────────────────────────────────────┘
-                          │ Pre-computed at build time
-                          │
-┌─────────────────────────┴───────────────────────────────────────┐
-│                     BUILD PIPELINE                               │
-│   scripts/export_frontend_data.py                                │
-│   └── Parquet → analytics → JSON → frontend/public/data/        │
-└─────────────────────────┬───────────────────────────────────────┘
-                          │
-┌─────────────────────────┴───────────────────────────────────────┐
-│                   DATA LAYER (Python)                             │
-│   src/proof/concentration.py ── Core analytics engine            │
-│   src/data/storage.py ── load_parquet() / save_parquet()        │
-│   src/data/fetcher.py ── yfinance with retry + validation       │
-│   src/config.py ── TOP_50_TICKERS, thresholds, inception date   │
-└─────────────────────────┬───────────────────────────────────────┘
-                          │
-┌─────────────────────────┴───────────────────────────────────────┐
-│                   AUTOMATION                                     │
-│   GitHub Actions — cron weekdays 22:30 UTC                      │
-│   └── fetch prices → update Parquet → export JSON → git push   │
-│   Vercel — auto-deploys on every push to main                   │
-└──────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────┐
+│  Layer 10: FRONTENDS                                                │
+│  ┌─────────────────────┐  ┌──────────────────────────────────────┐ │
+│  │  Public Analytics    │  │  Private Fund Dashboard              │ │
+│  │  frontend/           │  │  frontend-fund/                      │ │
+│  │  sp-index-lab.vercel │  │  sp-fund.vercel.app (auth-gated)    │ │
+│  └─────────────────────┘  └──────────────────────────────────────┘ │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 9: REPORTING — Jinja2 + weasyprint PDF tearsheets           │
+│  src/reporting/tearsheet.py, bhb_attribution.py                    │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 8: RISK MANAGEMENT — VaR/CVaR, circuit breakers             │
+│  src/risk/var_calculator.py, circuit_breaker.py, risk_snapshot.py  │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 7: EXECUTION — Broker-agnostic order routing                │
+│  BrokerInterface ABC → PaperBroker → AlpacaBroker → IBKRBroker    │
+│  src/execution/broker.py, paper_broker.py, get_broker()            │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 6: TRADING SYSTEM — 3 strategy pods                         │
+│  PodBase ABC → PassiveCore (70%) + VolOverlay (15%) + Active (15%) │
+│  src/trading/pods/passive_core.py, vol_overlay.py, active.py       │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 5: OPTIMIZER — Portfolio construction                       │
+│  HRP weights, LightGBM factor scoring, ensemble                   │
+│  src/optimizer/hrp.py, factor_model.py, ensemble.py                │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 4: REGIME DETECTION — Market state classification           │
+│  3-state Gaussian HMM (bull/neutral/bear)                          │
+│  src/optimizer/regime.py                                           │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 3: INDEX CONSTRUCTION — 4 derived indices                   │
+│  Mirror, Equal, SP-20 Alpha, SP-N Alpha                            │
+│  src/indices/mirror.py, equal.py, alpha.py, spn_alpha.py          │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 2: PROOF ENGINE — Concentration analytics                   │
+│  Variance decomposition, R² curve, weight analysis                 │
+│  src/proof/concentration.py                                        │
+├─────────────────────────────────────────────────────────────────────┤
+│  Layer 1: DATA PIPELINE — Market data ingestion                    │
+│  yfinance (equities) + Polygon.io (options, Phase 2) + FRED       │
+│  src/data/fetcher.py, storage.py, fred_loader.py                  │
+└─────────────────────────────────────────────────────────────────────┘
 ```
-
-**Core design principle**: everything is pre-computed. The frontend is a static site with zero server-side logic. All analytics run in Python at build time, serialized to JSON, served from CDN. Latency < 200ms because there's no database query at read time.
 
 ---
 
-## Stack Decisions
+## Key Design Decisions
 
-| Layer | Choice | Why |
-|-------|--------|-----|
-| Frontend | Next.js 16 (App Router) | Static export, Vercel-native, RSC support |
-| UI | React 19 + TypeScript strict | Type safety critical for financial data transforms |
-| Styling | Tailwind CSS v4 (`@theme inline`) | Utility-first, no runtime, custom tokens |
-| Animation | Framer Motion 12 | React-native API, AnimatePresence, spring physics |
-| Charts | Recharts 3 | Lightweight (~40KB), declarative, composable |
-| Tooltips | Radix UI | Accessible by default, headless |
-| Python analytics | pandas + sklearn | Ecosystem maturity, yfinance integration |
-| Portfolio optimization | PyPortfolioOpt | HRP + MVO + Black-Litterman out of the box (planned) |
-| ML | LightGBM | Fast tabular training, factor model scoring (planned) |
-| Regime detection | hmmlearn | Gaussian HMM, scikit-learn API (planned) |
-| Database | Supabase | Free PostgreSQL, 500MB, REST API |
-| Deployment | Vercel Hobby | Next.js-native, edge CDN, zero-config |
-| CI/CD | GitHub Actions | Free 2000 min/month, native integration |
-| Package manager | uv (Python), npm (JS) | uv: 10–100× faster than pip |
+| Decision | Rationale |
+|----------|-----------|
+| Broker-agnostic execution | ABC interface lets us swap PaperBroker → Alpaca → IBKR without touching strategy code |
+| Pod-based strategy architecture | Each pod is independently testable, allocatable, and killable |
+| Pre-computed frontend | Zero server-side logic — all analytics serialize to JSON, served from CDN |
+| Two separate frontends | Public site for marketing/research; private dashboard for fund ops (different auth, different data) |
+| Parquet over CSV | 10-50x compression, type preservation, columnar access for analytics |
+| HRP over MVO | HRP doesn't require covariance matrix inversion — more stable with 20-30 stocks |
+| Circuit breakers in risk layer | Hard stops at 15% drawdown prevent catastrophic loss before human review |
 
 ---
 
 ## Data Flow
 
-### Read path (user visits site)
+### Analytics Path (public site)
 ```
-Browser → Vercel CDN → Static HTML/JS bundle
-        → fetch(/public/data/*.json) from CDN edge cache
-        → useLabData hook: snake_case → camelCase transform
-        → React renders charts + tables
-```
-No server round-trip. All data is pre-computed.
-
-### Write path (daily automation)
-```
-GitHub Actions cron (22:30 UTC, weekdays)
-  → python scripts/daily_update.py
-    → yfinance.download(TOP_50_TICKERS + benchmarks)
-    → validate → update Parquet → write data/
-  → python scripts/export_frontend_data.py      ← not yet automated (issue #3)
-    → load Parquet → run analytics → write JSON → frontend/public/data/
-  → git add + commit + push
-  → Vercel auto-deploys on push
+yfinance → Parquet → concentration proof → JSON → Vercel CDN → Browser
 ```
 
-### Transform layer (JSON → TypeScript)
+### Trading Path (fund operations)
+```
+yfinance → Parquet → regime detection → optimizer → pod signals
+  → BrokerInterface.submit_order() → PaperBroker (simulated fills)
+  → RiskSnapshot → tearsheet PDF → fund dashboard
+```
 
-Python exports `snake_case`; TypeScript expects `camelCase`. Eight transform functions in `hooks/useLabData.ts` handle this boundary.
-
-| Python (JSON) | TypeScript |
-|---------------|------------|
-| `sp20_mirror` | `sp20Mirror` |
-| `r_squared` | `rSquared` |
-| `last_updated` | `lastUpdated` |
-| `annualised_volatility` | `annualizedVolatility` |
-| `max_drawdown` | `maxDrawdown` |
-| `sharpe_ratio` | `sharpe` |
+### Daily Automation
+```
+GitHub Actions (22:30 UTC weekdays)
+  ├── daily_update.yml: prices → Parquet → JSON → git push → Vercel redeploy
+  └── paper_trading.yml: signals → orders → fills → risk check → tearsheet
+```
 
 ---
 
-## Security
+## Stack
 
-| Secret | Stored | Accessed by |
-|--------|--------|-------------|
-| `SUPABASE_URL` | GitHub Secrets + `.env` | GitHub Actions, local dev |
-| `SUPABASE_KEY` | GitHub Secrets + `.env` | GitHub Actions, local dev |
-| `SUPABASE_SERVICE_KEY` | GitHub Secrets only | GitHub Actions write ops only |
-
-The frontend is fully static — no server-side secrets are exposed in client JS. `.env` is gitignored; `.env.example` provides the template.
+| Layer | Choice | Why |
+|-------|--------|-----|
+| Frontend | Next.js 16 (App Router) | Static export, Vercel-native |
+| Fund dashboard | Next.js + auth middleware | Gated access for fund data |
+| Python analytics | pandas + sklearn | Ecosystem maturity |
+| Portfolio optimization | PyPortfolioOpt (HRP) | Hierarchical risk parity out of the box |
+| ML signals | LightGBM | Fast tabular training, factor model scoring |
+| Regime detection | hmmlearn | Gaussian HMM, scikit-learn compatible |
+| Reporting | Jinja2 + weasyprint | HTML → PDF tearsheets |
+| Broker (paper) | Custom PaperBroker | Simulated fills with slippage model |
+| Broker (live) | Alpaca API | Commission-free, REST + WebSocket |
+| CI/CD | GitHub Actions | Free tier, two workflows |
+| Package manager | uv (Python), npm (JS) | uv: 10-100x faster than pip |
 
 ---
 
 ## Infrastructure Cost
 
-| Service | Tier | Current cost |
-|---------|------|-------------|
-| Vercel | Hobby (free) | $0 |
-| Supabase | Free | $0 |
-| GitHub Actions | Free | $0 |
-| yfinance | Free | $0 |
-| **Total** | | **$0/month** |
+| Service | Phase 2 (Paper) | Phase 3 (Live) |
+|---------|-----------------|----------------|
+| Vercel (x2) | $0 (Hobby) | $20/mo (Pro) |
+| GitHub Actions | $0 | $0 |
+| Polygon.io | $0 (free tier) | $29/mo |
+| Alpaca | — | $0 (commission-free) |
+| **Total** | **$0/month** | **~$49/month** |

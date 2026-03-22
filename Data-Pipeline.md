@@ -1,21 +1,17 @@
 # Data Pipeline
 
-The data pipeline runs entirely in Python. It has three stages: **fetch**, **store**, and **export**.
+Three data sources feed the system: **yfinance** (equities, live), **Polygon.io** (options, Phase 2), and **FRED** (macro, Phase 2).
 
 ---
 
-## Stage 1: Fetch — `src/data/fetcher.py`
+## Source 1: yfinance — Equity Prices (Live)
 
-Downloads daily OHLCV data from yfinance for:
-- 50 tickers (`TOP_50_TICKERS` in `src/config.py`)
-- S&P 500 benchmark (`^GSPC`)
-- VIX (`^VIX`) for regime detection
+`src/data/fetcher.py` downloads daily OHLCV for 50 tickers + benchmarks (^GSPC, ^VIX).
 
-**Key features:**
-- Retry with exponential backoff (3 attempts, 2s base delay)
-- Rate limiting: 1 request per second between tickers
+**Features:**
+- Retry with exponential backoff (3 attempts, 2s base)
+- Rate limiting: 1 req/s between tickers
 - Validation: rejects NaN > 1%, daily moves > ±20%, missing trading days
-- Returns a `pd.DataFrame` with columns `[open, high, low, close, volume, adj_close]` per ticker
 
 ```python
 from src.data.fetcher import DataFetcher
@@ -25,95 +21,73 @@ prices = fetcher.fetch(tickers=TOP_50_TICKERS, start="2014-01-01")
 
 ---
 
-## Stage 2: Store — `src/data/storage.py`
+## Source 2: Polygon.io — Options Data (Phase 2)
 
-Persists data as Parquet files in `data/`. Parquet is used over CSV because:
-- 10–50× smaller file size (columnar compression)
-- Preserves dtypes (datetime index, float64 prices)
-- Fast partial reads (columnar access)
+Required for the Vol Overlay pod. Will provide:
+- Options chains (calls/puts) for top-N holdings
+- Implied volatility surfaces
+- Greeks (delta, gamma, vega)
 
-```python
-from src.data.storage import save_parquet, load_parquet
-save_parquet(prices, "data/prices.parquet")
-prices = load_parquet("data/prices.parquet")
-```
-
-**Files in `data/`:**
-
-| File | Contents | Size |
-|------|----------|------|
-| `prices.parquet` | Daily adj_close for 51 tickers | ~2MB |
-| `returns.parquet` | Daily log returns | ~1.5MB |
-| `navs.parquet` | Cumulative NAV for all 4 indices | ~500KB |
-| `weights.parquet` | Portfolio weights per rebalance date | ~200KB |
-
-All Parquet files are committed to git as the source of truth. `.gitignore` excludes `*.parquet` by default — override with `!data/prices.parquet` if needed.
+Integration planned via `src/data/polygon_loader.py`. Free tier provides delayed data; $29/mo for real-time.
 
 ---
 
-## Stage 3: Export — `scripts/export_frontend_data.py`
+## Source 3: FRED — Macro Indicators (Phase 2)
 
-Reads Parquet → runs analytics → serializes to JSON → writes to `frontend/public/data/`.
+`src/data/fred_loader.py` will pull macro signals for the regime detection model:
+- 10Y-2Y yield spread (recession signal)
+- VIX term structure
+- Fed funds rate
+- Credit spreads (BAA-AAA)
 
-This is the bridge between the Python analytics engine and the React frontend.
+These feed into the HMM regime detector as auxiliary features.
 
-### Output files
+---
+
+## Storage Layer — `src/data/storage.py`
+
+All data persists as Parquet in `data/`. Parquet over CSV because: 10-50x smaller, preserves dtypes, columnar access.
 
 | File | Contents | Size |
 |------|----------|------|
-| `meta.json` | Inception date, last updated, N trading days, top 20 tickers | ~1KB |
-| `concentration_curve.json` | R² at N=1 to N=50, marginal R² | ~3KB |
-| `variance_decomposition.json` | R² by stock at N=20 | ~2KB |
-| `performance_nav.json` | Weekly-downsampled NAV series for 3 indices + S&P 500 | ~50KB |
-| `performance_metrics.json` | 15 metrics × 3 indices (CAGR, Sharpe, drawdown, etc.) | ~3KB |
-| `holdings.json` | Top 20 stocks: rank, ticker, name, sector, weight | ~4KB |
-| `drawdowns.json` | Weekly drawdown series for 3 indices | ~30KB |
-| `daily_deviations.json` | Daily return differential: Mirror − S&P 500 | ~100KB |
+| `prices.parquet` | Daily adj_close, 51 tickers | ~2MB |
+| `returns.parquet` | Daily log returns | ~1.5MB |
+| `navs.parquet` | Cumulative NAV, all 4 indices | ~500KB |
+| `weights.parquet` | Portfolio weights per rebalance | ~200KB |
+| `signals.parquet` | Trading signals (Phase 2) | ~100KB |
+| `positions.parquet` | Paper/live position history | ~50KB |
 
-### Downsampling
+---
 
-NAV and drawdown series are downsampled to weekly frequency to keep JSON size manageable:
-```python
-nav_weekly = nav_daily.resample("W").last()
-```
-This reduces `performance_nav.json` from ~500KB to ~50KB with no meaningful loss of visual fidelity.
+## Export — `scripts/export_frontend_data.py`
+
+Reads Parquet, runs analytics, serializes to JSON for the public frontend.
+
+| Output File | Contents |
+|-------------|----------|
+| `meta.json` | Inception date, last updated, top 20 tickers |
+| `concentration_curve.json` | R² at N=1 to N=50 |
+| `variance_decomposition.json` | R² contribution by stock |
+| `performance_nav.json` | Weekly NAV for 3 indices + S&P 500 |
+| `performance_metrics.json` | CAGR, Sharpe, drawdown, etc. |
+| `holdings.json` | Top 20: ticker, sector, weight |
+| `drawdowns.json` | Weekly drawdown series |
+| `daily_deviations.json` | Daily return differential |
+
+NAV and drawdown series are downsampled to weekly frequency to keep JSON under 50KB per file.
 
 ---
 
 ## Daily Automation
 
-The GitHub Actions workflow (`.github/workflows/daily_update.yml`) runs at **22:30 UTC weekdays** (after US market close):
+`.github/workflows/daily_update.yml` runs at **22:30 UTC weekdays**:
 
-```yaml
-- name: Update prices
-  run: uv run python scripts/daily_update.py
-
-- name: Export frontend JSON     # ← not yet in workflow (issue #3)
-  run: uv run python scripts/export_frontend_data.py
-
-- name: Commit and push
-  run: |
-    git add data/ frontend/public/data/
-    git diff --staged --quiet || git commit -m "chore: daily data update $(date +%Y-%m-%d)"
-    git push
+```
+fetch prices → validate → update Parquet → export JSON → git push → Vercel redeploy
 ```
 
-See [issue #3](https://github.com/zayansalman/sp-index-lab/issues/3) for the automation task.
-
----
-
-## Running Manually
-
+Manual run:
 ```bash
-# Full backfill (first time)
-uv run python scripts/backfill.py
-
-# Daily update
 uv run python scripts/daily_update.py
-
-# Export to frontend
 uv run python scripts/export_frontend_data.py
-
-# Verify output
-ls -lh frontend/public/data/
 ```

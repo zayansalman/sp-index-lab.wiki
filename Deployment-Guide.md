@@ -1,136 +1,101 @@
 # Deployment Guide
 
-## Overview
+## Two Vercel Deployments
 
-The frontend is deployed to Vercel as a static Next.js site. Every push to `main` triggers an automatic redeploy.
+| Property | Public Site | Fund Dashboard |
+|----------|------------|----------------|
+| Project | `sp-index-lab` | `sp-fund-dashboard` |
+| Root directory | `frontend` | `frontend-fund` |
+| Domain | `sp-index-lab.vercel.app` | `sp-fund.vercel.app` |
+| Auth | None (public) | Middleware-gated |
+| Deploys on | Push to `main` | Push to `main` |
 
-```
-git push origin main → Vercel auto-build → sp-index-lab.vercel.app
-```
-
----
-
-## Vercel Configuration
-
-| Setting | Value |
-|---------|-------|
-| Project | `sp-index-lab` |
-| Team | `zayansalmans-projects` |
-| Root Directory | `frontend` |
-| Framework | Next.js (auto-detected) |
-| Build command | `npm run build` (default) |
-| Output directory | `.next` (default) |
-| Production domain | `sp-index-lab.vercel.app` |
-
-The **Root Directory is `frontend`** — critical for a monorepo layout where Python and React share the same git repo.
+Both are static Next.js builds. The fund dashboard adds auth middleware to restrict access.
 
 ---
 
-## Manual Deploy
+## GitHub Actions Workflows
 
-```bash
-# From frontend/ directory
-cd frontend
-vercel --prod
+### 1. Daily Data Update — `daily_update.yml`
+
+Runs at **22:30 UTC weekdays** (after US market close).
+
+```
+Trigger: cron '30 22 * * 1-5' + manual dispatch
+Steps:
+  1. Checkout + setup uv
+  2. uv sync
+  3. uv run python scripts/daily_update.py
+  4. uv run python scripts/export_frontend_data.py
+  5. git add data/ frontend/public/data/
+  6. git commit + push → triggers Vercel redeploy
 ```
 
-First time requires `vercel login`.
+### 2. Paper Trading — `paper_trading.yml` (Phase 2)
 
----
+Runs at **22:45 UTC weekdays** (15 min after price update).
 
-## GitHub Actions CI/CD
-
-`.github/workflows/daily_update.yml` runs on a cron schedule and on manual trigger.
-
-**Current workflow** (prices only):
-```yaml
-on:
-  schedule:
-    - cron: '30 22 * * 1-5'   # 22:30 UTC weekdays = 6:30 PM ET
-  workflow_dispatch:            # manual trigger
-
-jobs:
-  update:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v2
-      - run: uv sync
-      - run: uv run python scripts/daily_update.py
-      - run: git add data/ && git commit -m "chore: daily update" && git push
 ```
-
-**Target workflow** (prices + JSON export, [issue #3](https://github.com/zayansalman/sp-index-lab/issues/3)):
-```yaml
-      - run: uv run python scripts/daily_update.py
-      - run: uv run python scripts/export_frontend_data.py
-      - run: |
-          git add data/ frontend/public/data/
-          git diff --staged --quiet || (git commit -m "chore: daily update $(date +%Y-%m-%d)" && git push)
+Trigger: cron '45 22 * * 1-5' + manual dispatch
+Steps:
+  1. Checkout + setup uv
+  2. uv sync
+  3. uv run python scripts/paper_trade.py
+  4. uv run python scripts/generate_tearsheet.py
+  5. Upload tearsheet artifact
+  6. Risk check — fail workflow if circuit breaker tripped
+  7. git add + commit position/signal data
 ```
 
 ---
 
 ## GitHub Secrets
 
-Add these in **Settings → Secrets and variables → Actions**:
-
-| Secret | Where to get it |
-|--------|----------------|
-| `SUPABASE_URL` | Supabase dashboard → Settings → API |
-| `SUPABASE_KEY` | Supabase dashboard → Settings → API (anon key) |
-| `SUPABASE_SERVICE_KEY` | Supabase dashboard → Settings → API (service_role) |
-
-The GitHub Actions workflow references these as:
-```yaml
-env:
-  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-  SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-```
+| Secret | Purpose |
+|--------|---------|
+| `SUPABASE_URL` | Database connection |
+| `SUPABASE_KEY` | Anon key for reads |
+| `SUPABASE_SERVICE_KEY` | Service role for writes |
+| `ALPACA_API_KEY` | Paper/live broker (Phase 2+) |
+| `ALPACA_SECRET_KEY` | Paper/live broker (Phase 2+) |
+| `POLYGON_API_KEY` | Options data (Phase 2+) |
 
 ---
 
-## Triggering a Manual Deploy
+## Manual Deploy
 
-Via Vercel CLI:
 ```bash
+# Public site
 cd frontend && vercel --prod
+
+# Fund dashboard
+cd frontend-fund && vercel --prod
 ```
 
-Via git push (triggers Vercel auto-deploy):
-```bash
-git commit --allow-empty -m "chore: trigger redeploy"
-git push origin main
-```
+## Manual Trigger (GitHub Actions)
 
-Via GitHub Actions (manual trigger):
-1. Go to Actions tab → `Daily Data Update`
-2. Click "Run workflow" → Run workflow
+Actions tab → select workflow → "Run workflow"
 
 ---
 
-## Monitoring Deployments
+## Data Freshness Check
 
-**Vercel dashboard**: https://vercel.com/zayansalmans-projects/sp-index-lab
-
-**Via CLI**:
-```bash
-vercel ls --cwd frontend   # list recent deployments
-```
-
-**Checking data freshness**:
 ```bash
 curl -s https://sp-index-lab.vercel.app/data/meta.json | jq '.last_updated'
 ```
 
----
-
 ## Rollback
 
-Via Vercel dashboard:
-1. Deployments tab → find previous deployment → "..." → "Promote to Production"
+Via Vercel dashboard: Deployments → find previous → Promote to Production.
 
-Via CLI:
 ```bash
 vercel rollback <deployment-url>
 ```
+
+---
+
+## Monitoring
+
+- **Vercel dashboard**: build logs, deployment history, analytics
+- **GitHub Actions**: workflow run history, failure alerts
+- **Risk alerts**: circuit breaker notifications via email (Phase 2)
